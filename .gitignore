@@ -2,3 +2,4 @@
 apple-codesign/docs/_build/
 dist/
 target/
+__pycache__/
