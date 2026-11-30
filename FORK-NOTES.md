@@ -29,6 +29,10 @@ Replaces `pkgutil --check-signature`: the table-of-contents checksum is recomput
 checksum; the signer must chain (every signature checked) to a built-in Apple root and be an installer certificate; and every file's
 archived and extracted checksums are checked, so a swapped payload is caught. The reported `chain` is in the same leaf-first order and
 spelling as `pkgutil --check-signature`, so recipes' `expected_authority_names` compare directly.
+Apple's tools write two signatures over the TOC checksum, CMS and RSA. Both are verified when present and must come from the same
+certificate. The RSA one is a standard PKCS#1 v1.5 signature in which the checksum itself is the digest (no second hash), which is why a
+generic "hash then verify" check, including upstream's `verify_rsa_checksum_signature`, reports false on genuine packages. A package with only
+one of the two is accepted (RSA-only gets a warning); the RSA-only path is untested because I have no such package.
 Apple's pkg CMS signatures use SHA-1 (`sha1WithRSAEncryption`) because that is what the format specifies; this is accepted for pkgs.
 
 ## Trust anchors
@@ -45,5 +49,5 @@ Everything in the signing certificate, signer info, signed attributes and signat
 Revocation; notarization tickets; Gatekeeper/XProtect policy; trusted-timestamp fallback for expired certificates (the
 timestamp token is not bound to the signature by upstream's `verify_time_stamp_token`, so I refuse to rely on it: pass
 `--at <signing time>` explicitly); `anchor apple` (non-generic), `cdhash`, `entitlement`, regex/ordered comparisons in
-requirements; `.mpkg`, `.xip`, DMG signatures; the legacy RSA signature in pkgs (Apple signs a pre-hashed form that a generic verifier cannot check; the CMS signature is required instead and, if an RSA signature is present, it must come from the same certificate); ad-hoc signatures are rejected on purpose.
+requirements; `.mpkg`, `.xip`, DMG signatures; ad-hoc signatures are rejected on purpose.
 Not reviewed by anyone but the author. Treat a pass as "no tampering found by this tool", not as Apple's verdict.

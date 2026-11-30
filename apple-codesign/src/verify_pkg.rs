@@ -14,9 +14,11 @@
 //! * every file's archived and extracted checksums match the table of contents,
 //!   so a swapped payload is caught even though the signature covers only the table.
 //!
-//! The legacy RSA signature that old tools also write is not verified (Apple signs a
-//! pre-hashed form that cannot be checked with a generic RSA verifier); packages must
-//! carry a CMS signature. Revocation and notarization are not checked.
+//! Apple's tools write two signatures over that checksum, a CMS signature and an RSA
+//! signature (PKCS#1 v1.5 with the checksum used directly as the digest). Both are
+//! verified when present and must come from the same certificate; a package with only one
+//! of them is accepted (RSA-only is flagged as a warning). Revocation and notarization
+//! are not checked.
 
 use {
     crate::{
@@ -78,6 +80,30 @@ impl Write for HashWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Verify Apple's xar RSA signature: PKCS#1 v1.5 where the signed "hash" is the TOC checksum itself.
+fn verify_rsa_prehashed(
+    cert: &x509_certificate::CapturedX509Certificate,
+    ctype: ChecksumType,
+    checksum: &[u8],
+    sig: &[u8],
+) -> Result<(), String> {
+    use rsa::{pkcs1::DecodeRsaPublicKey, Pkcs1v15Sign, RsaPublicKey};
+
+    // DER DigestInfo prefixes (RFC 8017 section 9.2 note 1).
+    let prefix: &[u8] = match ctype {
+        ChecksumType::Sha1 => &[0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14],
+        ChecksumType::Sha256 => &[0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20],
+        other => return Err(format!("unsupported checksum algorithm {other} for the RSA signature")),
+    };
+    let key = RsaPublicKey::from_pkcs1_der(&cert.public_key_data())
+        .map_err(|e| format!("not an RSA certificate: {e}"))?;
+    let scheme = Pkcs1v15Sign {
+        hash_len: Some(checksum.len()),
+        prefix: prefix.into(),
+    };
+    key.verify(scheme, checksum, sig).map_err(|e| e.to_string())
 }
 
 fn err(findings: &mut Vec<Finding>, path: &Path, msg: impl ToString) {
@@ -148,7 +174,7 @@ fn verify_pkg_inner(
             return None;
         }
     }
-    let (_ctype, checksum) = match xar.checksum() {
+    let (ctype, checksum) = match xar.checksum() {
         Ok(c) => c,
         Err(e) => {
             err(findings, path, format!("cannot read TOC checksum: {e}"));
@@ -156,41 +182,93 @@ fn verify_pkg_inner(
         }
     };
 
-    // 2. CMS signature over exactly that checksum
+    // 2. signatures over exactly that checksum. Apple's tools write two: a CMS signature and an
+    // RSA signature. Both sign the TOC checksum; the RSA one signs it as an already-computed
+    // digest (PKCS#1 v1.5 with a DigestInfo around the checksum, no second hash).
     let signed_data = match xar.cms_signature() {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            err(findings, path, "package is not signed (no CMS signature)");
-            return None;
-        }
+        Ok(s) => s,
         Err(e) => {
             err(findings, path, format!("cannot parse CMS signature: {e}"));
             return None;
         }
     };
-    let signers: Vec<_> = signed_data.signers().collect();
-    if signers.len() != 1 {
-        err(findings, path, format!("expected exactly one CMS signer, found {}", signers.len()));
-        return None;
-    }
-    let signer = signers[0];
-    if let Err(e) = signer.verify_signature_with_signed_data(&signed_data) {
-        err(findings, path, format!("CMS signature does not verify: {e}"));
-        return None;
-    }
-    if let Err(e) = signer.verify_message_digest_with_content(&checksum) {
-        err(findings, path, format!("CMS signature does not cover the table of contents checksum: {e}"));
-        return None;
-    }
-
-    // 3. certificate chain
-    let chain = match trust::build_chain(&signed_data, signer) {
-        Ok(c) => c,
+    let rsa = match xar.rsa_signature() {
+        Ok(r) => r,
         Err(e) => {
-            err(findings, path, format!("certificate chain: {e}"));
+            err(findings, path, format!("cannot read RSA signature: {e}"));
             return None;
         }
     };
+
+    let chain = match (&signed_data, &rsa) {
+        (None, None) => {
+            err(findings, path, "package is not signed");
+            return None;
+        }
+        (Some(sd), _) => {
+            let signers: Vec<_> = sd.signers().collect();
+            if signers.len() != 1 {
+                err(findings, path, format!("expected exactly one CMS signer, found {}", signers.len()));
+                return None;
+            }
+            let signer = signers[0];
+            if let Err(e) = signer.verify_signature_with_signed_data(sd) {
+                err(findings, path, format!("CMS signature does not verify: {e}"));
+                return None;
+            }
+            if let Err(e) = signer.verify_message_digest_with_content(&checksum) {
+                err(findings, path, format!("CMS signature does not cover the table of contents checksum: {e}"));
+                return None;
+            }
+            match trust::build_chain(sd, signer) {
+                Ok(c) => c,
+                Err(e) => {
+                    err(findings, path, format!("certificate chain: {e}"));
+                    return None;
+                }
+            }
+        }
+        (None, Some((_sig, certs))) => {
+            // Older packages carry only the RSA signature.
+            let leaf = match certs.first() {
+                Some(l) => l.clone(),
+                None => {
+                    err(findings, path, "RSA signature carries no certificate");
+                    return None;
+                }
+            };
+            findings.push(Finding {
+                severity: "warning",
+                path: path.display().to_string(),
+                message: "package has only the RSA signature (no CMS signature)".into(),
+            });
+            match trust::build_chain_from(leaf, certs.clone()) {
+                Ok(c) => c,
+                Err(e) => {
+                    err(findings, path, format!("certificate chain: {e}"));
+                    return None;
+                }
+            }
+        }
+    };
+
+    // The RSA signature, when present, must verify and come from the same certificate.
+    if let Some((sig, certs)) = &rsa {
+        match certs.first() {
+            Some(c) if c.constructed_data() == chain[0].constructed_data() => {
+                if let Err(e) = verify_rsa_prehashed(c, ctype, &checksum, sig) {
+                    err(findings, path, format!("RSA signature does not verify: {e}"));
+                    return None;
+                }
+            }
+            _ => {
+                err(findings, path, "RSA signature was made by a different certificate than the one that chains to Apple");
+                return None;
+            }
+        }
+    }
+
+    // 3. certificate policy
     let now = opts.at.unwrap_or_else(chrono::Utc::now);
     if let Err(e) = trust::check_validity(&chain, now) {
         err(findings, path, e);
@@ -202,12 +280,6 @@ fn verify_pkg_inner(
     {
         err(findings, path, "signing certificate is not an Apple installer certificate");
         return None;
-    }
-    // The legacy RSA signature, when present, must come from the same certificate.
-    if let Ok(Some((_sig, certs))) = xar.rsa_signature() {
-        if certs.first().map(|c| c.constructed_data()) != Some(chain[0].constructed_data()) {
-            err(findings, path, "legacy RSA signature was made by a different certificate than the CMS signature");
-        }
     }
 
     // 4. every file's recorded checksums

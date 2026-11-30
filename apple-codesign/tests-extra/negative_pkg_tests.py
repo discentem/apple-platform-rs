@@ -101,6 +101,15 @@ class T(unittest.TestCase):
         unexpected = [o for o in accepted if o not in benign]
         self.assertEqual(unexpected, [], "bit flips in the signing certificate / signed data were accepted")
 
+    def test_rsa_signature_modified(self):
+        """Apple's RSA signature (checksum used directly as the digest) is verified, not ignored."""
+        heap, size, clen, _ck, _x, _f = layout(self.data)
+        toc = zlib.decompress(self.data[size:size + clen]).decode("utf-8", "replace")
+        m = re.search(r"<signature[^>]*>\s*<offset>(\d+)</offset>\s*<size>(\d+)</size>", toc)
+        ro, rs = int(m.group(1)), int(m.group(2))
+        for pos in (heap + ro, heap + ro + rs // 2, heap + ro + rs - 1):
+            self.assertRejected(self.mutated(lambda b, p=pos: b.__setitem__(p, b[p] ^ 1)), "RSA signature")
+
     def test_payload_modified_signature_still_valid_but_checksum_catches_it(self):
         heap, _s, _c, _ck, _x, (fo, fl) = layout(self.data)
         pos = heap + fo + fl // 2

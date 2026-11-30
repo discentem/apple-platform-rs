@@ -41,7 +41,15 @@ pub fn build_chain(
         .ok_or("signing certificate is not embedded in the signature")?
         .clone();
 
-    let mut pool: Vec<CapturedX509Certificate> = signed_data.certificates().cloned().collect();
+    build_chain_from(leaf, signed_data.certificates().cloned().collect())
+}
+
+/// Build and verify a chain from a signing certificate and a pool of untrusted
+/// intermediates (typically embedded in the signature).
+pub fn build_chain_from(
+    leaf: CapturedX509Certificate,
+    mut pool: Vec<CapturedX509Certificate>,
+) -> Result<Vec<CapturedX509Certificate>, String> {
     pool.extend(KnownCertificate::all().iter().map(|c| (*c).clone()));
 
     let mut chain = vec![leaf];
