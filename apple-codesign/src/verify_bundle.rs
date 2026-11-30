@@ -157,6 +157,15 @@ pub fn verify_path(path: &Path, opts: &Options) -> Report {
 
     let signed = if path.is_dir() {
         verify_bundle(&mut ctx, path, 0)
+    } else if looks_like_pkg_name(path) {
+        // A file named *.pkg that is not a xar archive is not an installer; saying so beats a Mach-O parse
+        // error. Typically a vendor URL that now serves an HTML page (e.g. a 404 or a login page) with status 200.
+        let mut head = [0u8; 32];
+        let n = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+        let text = String::from_utf8_lossy(&head[..n]).to_lowercase();
+        let hint = if text.contains("<!doctype html") || text.contains("<html") { " (the file is an HTML page, not a package: the download URL probably no longer serves the installer)" } else { "" };
+        ctx.err(path.display(), format!("not a flat installer package (no 'xar!' header){hint}"));
+        None
     } else {
         verify_macho_file(&mut ctx, path, None)
     };
@@ -193,6 +202,10 @@ pub fn verify_path(path: &Path, opts: &Options) -> Report {
         findings: ctx.findings,
         ok,
     }
+}
+
+fn looks_like_pkg_name(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("pkg") || e.eq_ignore_ascii_case("mpkg")).unwrap_or(false)
 }
 
 fn bundle_info_plist(path: &Path) -> Option<plist::Dictionary> {
@@ -1051,6 +1064,7 @@ pub mod requirement {
     //! primary:= "identifier" STR
     //!         | "anchor" "apple" "generic"
     //!         | "certificate" POS "[" field "]" ("exists" | ("=" | "!=") STR)
+    //!         | "certificate" POS "=" "H" STR          (STR = 40 hex digits, SHA-1 of the certificate)
     //!         | "info" "[" key "]" ("exists" | ("=" | "!=") STR)
     //! POS    := "leaf" | "root" | INT       (negative counts from the anchor)
     //! field  := "subject.OU" | "subject.CN" | "subject.O" | "subject.C" | "field." OID
@@ -1092,6 +1106,8 @@ pub mod requirement {
         Identifier(String),
         AnchorAppleGeneric,
         Cert(Pos, String, Test),
+        /// `certificate <pos> = H"<40 hex>"`: SHA-1 of the DER certificate (Apple's definition).
+        CertHash(Pos, Vec<u8>),
         Info(String, Test),
     }
 
@@ -1269,6 +1285,20 @@ pub mod requirement {
                     Some(Tok::Word(w)) => Pos::Idx(w.parse::<i64>().map_err(|_| format!("bad certificate position '{w}'"))?),
                     other => return Err(format!("bad certificate position {other:?}")),
                 };
+                if matches!(self.peek(), Some(Tok::Sym('='))) {
+                    self.i += 1;
+                    if !self.word("H") {
+                        return Err("expected H\"<hex>\" after 'certificate <position> ='".into());
+                    }
+                    let hex = match self.next() {
+                        Some(Tok::Str(h)) => h,
+                        other => return Err(format!("expected a quoted hex hash after H, found {other:?}")),
+                    };
+                    let bytes = decode_hex(&hex).filter(|b| b.len() == 20).ok_or_else(|| {
+                        format!("certificate hash must be exactly 40 hex digits (SHA-1), got \"{hex}\"")
+                    })?;
+                    return Ok(Expr::CertHash(pos, bytes));
+                }
                 let field = self.bracket_key()?;
                 let test = self.test()?;
                 return Ok(Expr::Cert(pos, field, test));
@@ -1279,6 +1309,13 @@ pub mod requirement {
             }
             Err(format!("unsupported requirement syntax near {:?}", self.peek()))
         }
+    }
+
+    fn decode_hex(s: &str) -> Option<Vec<u8>> {
+        if s.len() % 2 != 0 || !s.is_ascii() {
+            return None;
+        }
+        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()
     }
 
     fn cert_at<'a>(chain: &'a [CapturedX509Certificate], pos: &Pos) -> Option<&'a CapturedX509Certificate> {
@@ -1340,6 +1377,13 @@ pub mod requirement {
             // The chain handed to us has already been verified up to an Apple root.
             Expr::AnchorAppleGeneric => !chain.is_empty(),
             Expr::Cert(pos, field, test) => eval_cert(cert_at(chain, pos), field, test)?,
+            Expr::CertHash(pos, want) => match cert_at(chain, pos) {
+                Some(c) => {
+                    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, c.constructed_data()).as_ref()
+                        == want.as_slice()
+                }
+                None => false,
+            },
             Expr::Info(key, test) => {
                 let v = info.and_then(|d| d.get(key)).and_then(|v| v.as_string());
                 match test {
@@ -1386,6 +1430,56 @@ pub mod requirement {
             for s in ["anchor apple", "cdhash H\"abcd\"", "entitlement[x] exists", "identifier \"a\" and certificate leaf[subject.CN] ~ \"x\""] {
                 let r = evaluate(s, "a", &[], None);
                 assert!(r.is_err(), "{s} should be rejected, got {r:?}");
+            }
+        }
+
+        fn apple_root() -> CapturedX509Certificate {
+            use x509_certificate::DigestAlgorithm;
+            crate::apple_certificates::KnownCertificate::all_roots()
+                .iter()
+                .find(|c| {
+                    c.fingerprint(DigestAlgorithm::Sha256).ok().map(|d| hex::encode(d.as_ref())).as_deref()
+                        == Some("b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024")
+                })
+                .map(|c| (*c).clone())
+                .expect("Apple Root CA")
+        }
+
+        /// `certificate <pos> = H"<sha1>"` (used by Omni Group's and Cyberduck's recipes).
+        #[test]
+        fn certificate_hash_requirement() {
+            // SHA-1 of the Apple Root CA (published by Apple)
+            const ROOT_SHA1: &str = "611e5b662c593a08ff58d14ae22452d198df6c60";
+            let chain = [apple_root()];
+            let r = |req: &str| evaluate(req, "a", &chain, None);
+            assert_eq!(r(&format!("certificate root = H\"{ROOT_SHA1}\"")), Ok(true));
+            assert_eq!(r(&format!("certificate leaf = H\"{}\"", ROOT_SHA1.to_uppercase())), Ok(true));
+            assert_eq!(r(&format!("certificate leaf = H\"{ROOT_SHA1}\" and identifier \"a\"")), Ok(true));
+            // different hash, flipped last nibble: false, not an error
+            assert_eq!(r("certificate root = H\"611e5b662c593a08ff58d14ae22452d198df6c61\""), Ok(false));
+            // position outside the chain: false
+            assert_eq!(r(&format!("certificate 3 = H\"{ROOT_SHA1}\"")), Ok(false));
+            // as an `or` alternative to a failing test it must not rescue it
+            assert_eq!(r("identifier \"zzz\" and certificate root = H\"00\"").is_err(), true);
+            assert_eq!(
+                r("identifier \"zzz\" and certificate root = H\"0000000000000000000000000000000000000000\""),
+                Ok(false)
+            );
+        }
+
+        #[test]
+        fn malformed_certificate_hash_is_rejected() {
+            let chain = [apple_root()];
+            for s in [
+                "certificate leaf = \"611e5b662c593a08ff58d14ae22452d198df6c60\"", // missing H
+                "certificate leaf = H611e5b662c593a08ff58d14ae22452d198df6c60",    // not quoted
+                "certificate leaf = H\"611e5b662c593a08ff58d14ae22452d198df6c\"",   // too short
+                "certificate leaf = H\"zz1e5b662c593a08ff58d14ae22452d198df6c60\"", // not hex
+                "certificate leaf = H\"611e5b662c593a08ff58d14ae22452d198df6c6011\"", // too long
+                "certificate leaf != H\"611e5b662c593a08ff58d14ae22452d198df6c60\"", // != not supported
+                "cdhash H\"611e5b662c593a08ff58d14ae22452d198df6c60\"",
+            ] {
+                assert!(evaluate(s, "a", &chain, None).is_err(), "{s} should be rejected");
             }
         }
 

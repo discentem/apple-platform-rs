@@ -58,6 +58,23 @@ Some older tools (e.g. a 2017 Adobe updater pkg) sign the content directly with 
 OpenSSL accepts. The CMS library used here rejects those, so `trust::verify_signer_over_content` verifies that case itself (RSA PKCS#1 v1.5
 over the digest of the content). Found by the recipe CI as a false rejection and cross-checked with `openssl cms -verify`.
 
+## Gaps fixed on branch `sigfix` (found by the recipe CI)
+- **`certificate <pos> = H"<sha1>"` requirements** (OmniOutliner4/OmniGraffle6 recipes; Cyberduck's `or certificate root = H"..."`). Evaluates the
+  SHA-1 of the DER certificate at that chain position, as Apple defines it. Exactly 40 hex digits and `=` only; `!=`, other digest sizes, `cdhash`
+  stay errors. The chain was already verified to an Apple root, so this only narrows what is accepted. Tests: unit tests in `verify_bundle.rs`
+  and `tests-extra/negative_sigfix_tests.py`.
+- **Signing-time attribute with seconds = 60** (OmniGraffle 6.6.2 plug-ins: UTCTime `170104212560Z`). The CMS crate's decoder rejected the whole signature.
+  `third_party/cryptographic-message-syntax` is a vendored copy of crates.io 0.28.0 (wired in with `[patch.crates-io]`) with one local change:
+  exactly that encoding (tag 0x17, 13 bytes of digits + `Z`, ss = `60`) is read with the seconds clamped to 59. Anything else still errors. Nothing
+  trusts that attribute (expiry fallback uses the verified RFC 3161 token only), and the signature still covers its exact bytes, so editing it breaks
+  the signature (tamper tests in `negative_sigfix_tests.py`).
+- A file named `*.pkg`/`*.mpkg` that is not a xar archive now says so (and notes when it is an HTML page) instead of a Mach-O parse error.
+
+## Known genuine failure: Adium 1.5.10.4
+Five frameworks (AIUtilities, Adium, AutoHyperlinks, libotr, libpurple) carry a code signature on the bare Mach-O whose Info.plist/CodeResources special
+slots are empty (slot 1 is all zeroes, no slot 3), and the app's CodeResources seals a different cdhash for each of them than any CodeDirectory they
+contain (SHA-1, SHA-256 alternate). The other frameworks of the same app (Sparkle, libgpgerror, ...) verify, so the seal computation is right. Not changed.
+
 ## What it does not do
 Revocation; notarization tickets; Gatekeeper/XProtect policy; `anchor apple` (non-generic), `cdhash`, `entitlement`, regex/ordered comparisons in
 requirements; `.mpkg`, `.xip`, DMG signatures; ad-hoc signatures are rejected on purpose.

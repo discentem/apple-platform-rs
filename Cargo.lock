@@ -1307,8 +1307,6 @@ dependencies = [
 [[package]]
 name = "cryptographic-message-syntax"
 version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2c67889c5743b5987961460fbc999dbfa1bb4c7a8e5bfe37eb4d5e678ccb6d1"
 dependencies = [
  "bcder",
  "bytes",

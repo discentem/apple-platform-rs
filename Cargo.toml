@@ -11,5 +11,11 @@ members = [
     'apple-xar',
     'app-store-connect',
     'cpio-archive',
+    'third_party/cryptographic-message-syntax',
 ]
 resolver = "2"
+
+# Local patch: tolerate a leap-second (ss=60) UTCTime in the informational signing-time attribute.
+# See third_party/cryptographic-message-syntax/src/lib.rs `leap_second_utctime` and FORK-NOTES.md.
+[patch.crates-io]
+cryptographic-message-syntax = { path = "third_party/cryptographic-message-syntax" }
