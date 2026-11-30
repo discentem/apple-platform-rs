@@ -45,9 +45,20 @@ Flipping bits in: ASN.1 NULL parameters, the value byte of a BOOLEAN (0xfe and 0
 copies of Apple CA certificates, and the unsigned timestamp token is accepted, because none of them change what is trusted.
 Everything in the signing certificate, signer info, signed attributes and signature value is rejected (see `negative_pkg_tests.py`).
 
+## Timestamps and expired certificates
+Developer ID certificates last about five years, but signatures stay valid forever if they were timestamped (that is what `codesign` does).
+When a certificate has expired, `verify-strict` falls back to the time of the signature's RFC 3161 token, but only a *trusted* one: the
+token's own CMS signature verifies; its signer chains (all signatures) to a built-in Apple root, is valid at the token time and carries
+the time-stamping key usage; and its message imprint equals the hash of this very signature, so it cannot be transplanted. The result is
+a `warning` naming the time used. `--at <time>` evaluates at an explicit instant and disables the fallback. A token that fails any check
+gives the original "expired" error.
+
+## CMS signatures without signed attributes
+Some older tools (e.g. a 2017 Adobe updater pkg) sign the content directly with no signed attributes, which RFC 5652 permits and
+OpenSSL accepts. The CMS library used here rejects those, so `trust::verify_signer_over_content` verifies that case itself (RSA PKCS#1 v1.5
+over the digest of the content). Found by the recipe CI as a false rejection and cross-checked with `openssl cms -verify`.
+
 ## What it does not do
-Revocation; notarization tickets; Gatekeeper/XProtect policy; trusted-timestamp fallback for expired certificates (the
-timestamp token is not bound to the signature by upstream's `verify_time_stamp_token`, so I refuse to rely on it: pass
-`--at <signing time>` explicitly); `anchor apple` (non-generic), `cdhash`, `entitlement`, regex/ordered comparisons in
+Revocation; notarization tickets; Gatekeeper/XProtect policy; `anchor apple` (non-generic), `cdhash`, `entitlement`, regex/ordered comparisons in
 requirements; `.mpkg`, `.xip`, DMG signatures; ad-hoc signatures are rejected on purpose.
 Not reviewed by anyone but the author. Treat a pass as "no tampering found by this tool", not as Apple's verdict.

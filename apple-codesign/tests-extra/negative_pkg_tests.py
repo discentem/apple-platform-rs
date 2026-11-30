@@ -151,5 +151,68 @@ class T(unittest.TestCase):
         self.assertRejected(out)
 
 
+OLD = os.environ.get("EXPIRED_PKG")  # a package whose signing certificate has expired but carries a trusted timestamp
+
+
+@unittest.skipUnless(OLD and shutil.which("openssl"), "set EXPIRED_PKG=<pkg with expired cert + timestamp> (needs openssl for offsets)")
+class ExpiredCertificateTimestamp(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="tstest-"); cls.data = read(OLD)
+        heap, _s, _c, _ck, (xo, xs), _f = layout(cls.data)
+        cls.heap, cls.xo, cls.xs = heap, xo, xs
+        cms = os.path.join(cls.tmp, "cms.der"); write(cms, cls.data[heap + xo: heap + xo + xs])
+        lines = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", cms, "-i"], capture_output=True, text=True).stdout.splitlines()
+        i = next(k for k, l in enumerate(lines) if "timeStampToken" in l)
+        cls.token_start = int(lines[i].split(":")[0]); cls.token_end = xs
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def mutated(self, pos):
+        b = bytearray(self.data); b[self.heap + self.xo + pos] ^= 1
+        p = os.path.join(self.tmp, "m.pkg"); write(p, bytes(b)); return p
+
+    def test_valid_only_through_trusted_timestamp(self):
+        code, out = run("verify-strict", OLD)
+        self.assertEqual(code, 0, out[-600:]); self.assertIn("trusted timestamp", out)
+
+    def test_explicit_time_disables_fallback(self):
+        code, out = run("verify-strict", OLD, "--at", "2030-01-01T00:00:00Z"); self.assertNotEqual(code, 0)
+
+    def test_tampering_with_the_token_removes_trust(self):
+        """The certificate is expired, so the timestamp token is the only thing keeping the package valid.
+        Flip bits across the token; everything that matters must make verification fail. Tolerated by design:
+        the token's embedded copies of Apple's *intermediate and root CA* certificates (we use our built-in ones)."""
+        tok_off = self.token_start - 0  # start of the id-smime-aa-timeStampToken attribute
+        blob = self.data[self.heap + self.xo: self.heap + self.xo + self.xs]
+        cms = os.path.join(self.tmp, "c.der"); write(cms, blob)
+        rows = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", cms, "-i"], capture_output=True, text=True).stdout.splitlines()
+        def off(l): return int(l.split(":")[0].strip())
+        i = next(k for k, l in enumerate(rows) if "timeStampToken" in l)
+        set_off, seq_off = off(rows[i + 1]), off(rows[i + 2])
+        seq_len = int(re.search(r"hl= *(\d+) l= *(\d+)", rows[i + 2]).group(1)) + int(re.search(r"hl= *(\d+) l= *(\d+)", rows[i + 2]).group(2))
+        token = blob[seq_off: seq_off + seq_len]
+        tok = os.path.join(self.tmp, "tok.der"); write(tok, token)
+        parts = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", tok, "-i"], capture_output=True, text=True).stdout.splitlines()
+        big = [l for l in parts if re.search(r"d=4 .*SEQUENCE", l) and int(re.search(r"\sl= *(\d+)", l).group(1)) > 500]
+        certs = [(off(l), int(re.search(r"hl= *(\d+) l= *(\d+)", l).group(1)) + int(re.search(r"hl= *(\d+) l= *(\d+)", l).group(2))) for l in big[:3]]
+        unused = certs[1:3]                                   # intermediate + root copies
+        nulls = {off(l) for l in parts if re.search(r"prim: *NULL", l)}
+        bools = {off(l) + 2 for l in parts if re.search(r"prim: *BOOLEAN", l)}
+        benign = nulls | bools | {c[0] for c in certs}
+        step = max(1, len(token) // 300)
+        accepted = []
+        for rel in range(8, len(token), step):
+            if any(a <= rel < a + n for a, n in unused) or rel in benign:
+                continue
+            code, _ = run("verify-strict", self.mutated(seq_off + rel))
+            if code == 0:
+                accepted.append(rel)
+        print(f"\n    timestamp token {len(token)} bytes: {len(range(8, len(token), step))} flips sampled, accepted outside the allowed set: {accepted}")
+        self.assertEqual(accepted, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

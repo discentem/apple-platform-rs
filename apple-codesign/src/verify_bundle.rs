@@ -376,9 +376,13 @@ fn verify_slice(
             return None;
         }
     };
-    if let Err(e) = crate::trust::check_validity(&chain, ctx.now) {
-        ctx.err(display, e);
-        return None;
+    match crate::trust::check_validity_with_timestamp(&chain, signer, ctx.now, ctx.opts.at.is_some()) {
+        Ok(Some(note)) => ctx.warn(display, note),
+        Ok(None) => {}
+        Err(e) => {
+            ctx.err(display, e);
+            return None;
+        }
     }
     if !chain[0]
         .apple_extended_key_usage_purposes()
@@ -498,23 +502,24 @@ fn resolve_layout(dir: &Path) -> Result<Layout, String> {
         .map_err(|e| format!("Info.plist: {e}"))?
         .into_dictionary()
         .ok_or("Info.plist is not a dictionary")?;
-    // Without CFBundleExecutable, the loader uses the bundle's own name.
-    let fallback = dir
+    // Without CFBundleExecutable (or when it names a missing file) fall back to the bundle's own name.
+    let stem = dir
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .ok_or("cannot derive executable name")?;
-    let exe_name = info
-        .get("CFBundleExecutable")
-        .and_then(|v| v.as_string())
-        .unwrap_or(fallback.as_str());
-    if exe_name.contains('/') || exe_name.contains("..") {
-        return Err("suspicious CFBundleExecutable".into());
+    let mut names: Vec<String> = vec![];
+    if let Some(n) = info.get("CFBundleExecutable").and_then(|v| v.as_string()) {
+        if n.contains('/') || n.contains("..") {
+            return Err("suspicious CFBundleExecutable".into());
+        }
+        names.push(n.to_string());
     }
-    let main_exec = if content_root.join("MacOS").join(exe_name).is_file() {
-        content_root.join("MacOS").join(exe_name)
-    } else {
-        content_root.join(exe_name)
-    };
+    names.push(stem);
+    let main_exec = names
+        .iter()
+        .flat_map(|n| [content_root.join("MacOS").join(n), content_root.join(n)])
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("main executable not found (tried {})", names.join(", ")))?;
     let code_resources = content_root.join("_CodeSignature/CodeResources");
     Ok(Layout {
         content_root,
@@ -727,7 +732,9 @@ fn walk(
         if rel == "_CodeSignature" || rel == "CodeResources" {
             continue;
         }
-        if abs == layout.main_exec {
+        // The main executable and Info.plist are bound by the executable's special slots, not CodeResources.
+        if abs == layout.main_exec || abs == layout.info_plist {
+            seen.insert(rel.clone()); // older signatures also list them in CodeResources
             continue;
         }
 
@@ -776,6 +783,18 @@ fn walk(
     }
 }
 
+fn looks_like_macho(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)) {
+        Ok(()) => matches!(
+            u32::from_be_bytes(magic),
+            0xfeed_face | 0xfeed_facf | 0xcefa_edfe | 0xcffa_edfe | 0xcafe_babe | 0xcafe_bab0 | 0xbeba_feca | 0xb0ba_feca
+        ),
+        Err(_) => false,
+    }
+}
+
 fn check_seal(ctx: &mut Ctx, _res: &Resources, _rel: &str, abs: &Path, seal: &Seal, depth: usize) {
     let display = abs.display().to_string();
     let md = match std::fs::symlink_metadata(abs) {
@@ -803,6 +822,16 @@ fn check_seal(ctx: &mut Ctx, _res: &Resources, _rel: &str, abs: &Path, seal: &Se
         ctx.nested += 1;
         let nested = if md.is_dir() {
             verify_bundle(ctx, abs, depth + 1)
+        } else if !looks_like_macho(abs) {
+            // codesign signs non-Mach-O files in code locations (scripts, headers, Lua bytecode, ...) as "generic
+            // code" and keeps the signature in extended attributes (com.apple.cs.*), which neither a DMG extraction
+            // nor this verifier carries. Fail closed with a precise reason rather than a parse error.
+            ctx.err(
+                &display,
+                "sealed as generic code whose signature is stored in extended attributes (com.apple.cs.*); \
+                 verifying that is not supported",
+            );
+            return;
         } else {
             verify_macho_file(ctx, abs, None)
         };

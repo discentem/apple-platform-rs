@@ -89,21 +89,12 @@ fn verify_rsa_prehashed(
     checksum: &[u8],
     sig: &[u8],
 ) -> Result<(), String> {
-    use rsa::{pkcs1::DecodeRsaPublicKey, Pkcs1v15Sign, RsaPublicKey};
-
-    // DER DigestInfo prefixes (RFC 8017 section 9.2 note 1).
-    let prefix: &[u8] = match ctype {
-        ChecksumType::Sha1 => &[0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14],
-        ChecksumType::Sha256 => &[0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20],
+    let prefix = match ctype {
+        ChecksumType::Sha1 => trust::DIGEST_INFO_SHA1,
+        ChecksumType::Sha256 => trust::DIGEST_INFO_SHA256,
         other => return Err(format!("unsupported checksum algorithm {other} for the RSA signature")),
     };
-    let key = RsaPublicKey::from_pkcs1_der(&cert.public_key_data())
-        .map_err(|e| format!("not an RSA certificate: {e}"))?;
-    let scheme = Pkcs1v15Sign {
-        hash_len: Some(checksum.len()),
-        prefix: prefix.into(),
-    };
-    key.verify(scheme, checksum, sig).map_err(|e| e.to_string())
+    trust::rsa_verify_prehashed(cert, prefix, checksum, sig)
 }
 
 fn err(findings: &mut Vec<Finding>, path: &Path, msg: impl ToString) {
@@ -212,12 +203,8 @@ fn verify_pkg_inner(
                 return None;
             }
             let signer = signers[0];
-            if let Err(e) = signer.verify_signature_with_signed_data(sd) {
-                err(findings, path, format!("CMS signature does not verify: {e}"));
-                return None;
-            }
-            if let Err(e) = signer.verify_message_digest_with_content(&checksum) {
-                err(findings, path, format!("CMS signature does not cover the table of contents checksum: {e}"));
+            if let Err(e) = trust::verify_signer_over_content(sd, signer, &checksum) {
+                err(findings, path, e);
                 return None;
             }
             match trust::build_chain(sd, signer) {
@@ -270,9 +257,22 @@ fn verify_pkg_inner(
 
     // 3. certificate policy
     let now = opts.at.unwrap_or_else(chrono::Utc::now);
-    if let Err(e) = trust::check_validity(&chain, now) {
-        err(findings, path, e);
-        return None;
+    // The timestamp lives on the CMS signer; RSA-only packages have none.
+    let validity = match &signed_data {
+        Some(sd) => trust::check_validity_with_timestamp(&chain, sd.signers().next().unwrap(), now, opts.at.is_some()),
+        None => trust::check_validity(&chain, now).map(|_| None),
+    };
+    match validity {
+        Ok(Some(note)) => findings.push(Finding {
+            severity: "warning",
+            path: path.display().to_string(),
+            message: note,
+        }),
+        Ok(None) => {}
+        Err(e) => {
+            err(findings, path, e);
+            return None;
+        }
     }
     let ekus = chain[0].apple_extended_key_usage_purposes();
     if !ekus.contains(&ExtendedKeyUsagePurpose::DeveloperIdInstaller)
