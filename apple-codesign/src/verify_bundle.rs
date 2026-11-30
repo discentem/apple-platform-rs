@@ -40,7 +40,6 @@
 
 use {
     crate::{
-        apple_certificates::KnownCertificate,
         certificate::{AppleCertificate, ExtendedKeyUsagePurpose},
         embedded_signature::{CodeSigningSlot, EmbeddedSignature},
         macho::{MachFile, MachOBinary},
@@ -83,6 +82,8 @@ pub struct Identity {
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// "pkg", "bundle" or "macho".
+    pub kind: &'static str,
     pub path: String,
     pub identity: Option<Identity>,
     pub requirement: Option<String>,
@@ -141,6 +142,10 @@ impl Ctx<'_> {
 
 /// Verify a Mach-O file or bundle directory.
 pub fn verify_path(path: &Path, opts: &Options) -> Report {
+    if crate::reader::path_is_xar(path).unwrap_or(false) {
+        return crate::verify_pkg::verify_pkg(path, opts);
+    }
+
     let mut ctx = Ctx {
         opts,
         now: opts.at.unwrap_or_else(Utc::now),
@@ -178,6 +183,7 @@ pub fn verify_path(path: &Path, opts: &Options) -> Report {
     let ok = signed.is_some() && !ctx.findings.iter().any(|f| f.severity == "error");
 
     Report {
+        kind: if path.is_dir() { "bundle" } else { "macho" },
         path: path.display().to_string(),
         identity: signed.map(|s| s.identity),
         requirement: opts.requirement.clone(),
@@ -363,27 +369,16 @@ fn verify_slice(
     }
 
     // ---- certificate chain ----
-    let chain = match build_chain(&signed_data, signer) {
+    let chain = match crate::trust::build_chain(&signed_data, signer) {
         Ok(c) => c,
         Err(e) => {
             ctx.err(display, format!("certificate chain: {e}"));
             return None;
         }
     };
-    for cert in &chain {
-        if !cert.time_constraints_valid(Some(ctx.now)) {
-            ctx.err(
-                display,
-                format!(
-                    "certificate '{}' is not valid at {} (valid {} to {}); trusted-timestamp fallback is not implemented, pass an explicit time to evaluate at signing time",
-                    cert.subject_common_name().unwrap_or_default(),
-                    ctx.now.to_rfc3339(),
-                    cert.validity_not_before().to_rfc3339(),
-                    cert.validity_not_after().to_rfc3339()
-                ),
-            );
-            return None;
-        }
+    if let Err(e) = crate::trust::check_validity(&chain, ctx.now) {
+        ctx.err(display, e);
+        return None;
     }
     if !chain[0]
         .apple_extended_key_usage_purposes()
@@ -431,7 +426,7 @@ fn verify_slice(
         identifier: cds[0].1.ident.to_string(),
         team_id: cds[0].1.team_name.as_ref().map(|t| t.to_string()).or_else(|| chain[0].apple_team_id()),
         cdhashes: cdhashes.iter().map(hex::encode).collect(),
-        chain: chain.iter().map(|c| c.subject_common_name().unwrap_or_default()).collect(),
+        chain: crate::trust::names(&chain),
     };
 
     Some(Signed {
@@ -466,46 +461,6 @@ fn signed_cdhashes(signer: &SignerInfo) -> Option<Vec<Vec<u8>>> {
         }
     }
     None
-}
-
-fn is_known_root(cert: &CapturedX509Certificate) -> bool {
-    KnownCertificate::all_roots()
-        .iter()
-        .any(|r| r.constructed_data() == cert.constructed_data())
-}
-
-fn build_chain(signed_data: &SignedData, signer: &SignerInfo) -> Result<Vec<CapturedX509Certificate>, String> {
-    let (issuer, serial) = signer
-        .certificate_issuer_and_serial()
-        .ok_or("signer does not identify its certificate by issuer and serial")?;
-    let leaf = signed_data
-        .certificates()
-        .find(|c| c.issuer_name() == issuer && c.serial_number_asn1() == serial)
-        .ok_or("signing certificate is not embedded in the signature")?
-        .clone();
-
-    let mut pool: Vec<CapturedX509Certificate> = signed_data.certificates().cloned().collect();
-    pool.extend(KnownCertificate::all().iter().map(|c| (*c).clone()));
-
-    let mut chain = vec![leaf];
-    loop {
-        let cur = chain.last().unwrap().clone();
-        if is_known_root(&cur) {
-            return Ok(chain);
-        }
-        if chain.len() >= 8 {
-            return Err("chain too long".into());
-        }
-        let next = pool.iter().find(|cand| {
-            cur.issuer_name() == cand.subject_name()
-                && cand.constructed_data() != cur.constructed_data()
-                && cur.verify_signed_by_certificate(cand).is_ok()
-        });
-        match next {
-            Some(n) => chain.push(n.clone()),
-            None => return Err("does not chain to a known Apple root CA".into()),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1823,8 +1823,8 @@ impl CliCommand for Verify {
 }
 
 #[derive(Parser)]
-struct VerifyBundle {
-    /// Path of a bundle directory (.app, .framework, ...) or a Mach-O file
+struct VerifyStrict {
+    /// Path of a flat .pkg, a bundle directory (.app, .framework, ...) or a Mach-O file
     path: PathBuf,
 
     /// Code requirement to evaluate, in `codesign -R` syntax (subset)
@@ -1844,7 +1844,7 @@ struct VerifyBundle {
     json: bool,
 }
 
-impl CliCommand for VerifyBundle {
+impl CliCommand for VerifyStrict {
     fn run(&self, _context: &Context) -> Result<(), AppleCodesignError> {
         let at = match &self.at {
             Some(t) => Some(
@@ -1868,12 +1868,14 @@ impl CliCommand for VerifyBundle {
                 println!("{}: {}: {}", f.severity, f.path, f.message);
             }
             if let Some(id) = &report.identity {
-                println!("identifier: {}", id.identifier);
+                if !id.identifier.is_empty() {
+                    println!("identifier: {}", id.identifier);
+                }
                 if let Some(t) = &id.team_id {
                     println!("team id: {t}");
                 }
                 println!("chain: {}", id.chain.join(" -> "));
-                println!("cdhash: {}", id.cdhashes.join(", "));
+                println!("{}: {}", if report.kind == "pkg" { "toc checksum" } else { "cdhash" }, id.cdhashes.join(", "));
             }
             println!(
                 "{} files hashed, {} nested code objects verified",
@@ -2447,8 +2449,8 @@ enum Subcommands {
     /// Verifies code signature data
     Verify(Verify),
 
-    /// Strictly verifies a signed bundle or Mach-O file (fork addition)
-    VerifyBundle(VerifyBundle),
+    /// Strictly verifies a signed .pkg, bundle or Mach-O file (fork addition)
+    VerifyStrict(VerifyStrict),
 
     /// Export CA certificates from the Windows Store
     WindowsStoreExportCertificateChain(WindowsStoreExportCertificateChain),
@@ -2497,7 +2499,7 @@ impl Subcommands {
             Subcommands::SmartcardScan(c) => c,
             Subcommands::Staple(c) => c,
             Subcommands::Verify(c) => c,
-            Subcommands::VerifyBundle(c) => c,
+            Subcommands::VerifyStrict(c) => c,
             Subcommands::WindowsStoreExportCertificateChain(c) => c,
             Subcommands::WindowsStorePrintCertificates(c) => c,
             Subcommands::X509Oids(c) => c,

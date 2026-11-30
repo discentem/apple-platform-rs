@@ -1,4 +1,4 @@
-"""Tamper tests for `rcodesign verify-bundle` against a real signed app.
+"""Tamper tests for `rcodesign verify-strict` against a real signed app.
 
     RCODESIGN=/path/to/rcodesign APP=/path/to/Firefox.app python3 negative_tests.py
 
@@ -82,13 +82,13 @@ class T(unittest.TestCase):
         return os.path.join(self.app, rel)
 
     def assertFails(self, *needles, args=()):
-        code, out = run("verify-bundle", self.app, *args)
+        code, out = run("verify-strict", self.app, *args)
         self.assertNotEqual(code, 0, f"tampered app was ACCEPTED:\n{out[-800:]}")
         if needles:
             self.assertTrue(any(n in out for n in needles), f"expected one of {needles} in:\n{out[-1200:]}")
 
     def test_00_pristine_passes(self):
-        code, out = run("verify-bundle", self.app)
+        code, out = run("verify-strict", self.app)
         self.assertEqual(code, 0, out[-1500:])
         self.assertIn("OK", out)
 
@@ -151,8 +151,8 @@ class T(unittest.TestCase):
         data[start + at + len(IDENT) - 1] ^= 0x01
         write(path, data)
         stock_code, stock_out = run("verify", path)
-        code, out = run("verify-bundle", self.app)
-        self.assertNotEqual(code, 0, "CodeDirectory tamper accepted by verify-bundle")
+        code, out = run("verify-strict", self.app)
+        self.assertNotEqual(code, 0, "CodeDirectory tamper accepted by verify-strict")
         self.assertIn("not bound", out)
         print(f"\n    stock `rcodesign verify` on the same tampered binary: exit {stock_code} -> "
               f"{'ACCEPTED (gap)' if stock_code == 0 else 'rejected'}")
@@ -180,7 +180,7 @@ class T(unittest.TestCase):
         c, o = run("sign", "--pem-file", base + ".crt", "--pem-file", base + ".key", target, out)
         if c != 0 or not os.path.exists(out):
             self.skipTest(f"could not self-sign: {o[-300:]}")
-        code, o = run("verify-bundle", out)
+        code, o = run("verify-strict", out)
         self.assertNotEqual(code, 0, o); self.assertIn("Apple root", o)
 
     def test_adhoc_signed_rejected(self):
@@ -188,7 +188,7 @@ class T(unittest.TestCase):
         c, o = run("sign", target, out)
         if c != 0:
             self.skipTest(f"could not ad-hoc sign: {o[-300:]}")
-        code, o = run("verify-bundle", out)
+        code, o = run("verify-strict", out)
         self.assertNotEqual(code, 0, o)
 
 
