@@ -1823,6 +1823,79 @@ impl CliCommand for Verify {
 }
 
 #[derive(Parser)]
+struct VerifyBundle {
+    /// Path of a bundle directory (.app, .framework, ...) or a Mach-O file
+    path: PathBuf,
+
+    /// Code requirement to evaluate, in `codesign -R` syntax (subset)
+    #[arg(short = 'R', long)]
+    requirement: Option<String>,
+
+    /// Evaluate certificate validity at this RFC 3339 instant instead of now
+    #[arg(long, value_name = "TIME")]
+    at: Option<String>,
+
+    /// Downgrade a missing Info.plist/resource binding from an error to a warning
+    #[arg(long)]
+    lenient: bool,
+
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+impl CliCommand for VerifyBundle {
+    fn run(&self, _context: &Context) -> Result<(), AppleCodesignError> {
+        let at = match &self.at {
+            Some(t) => Some(
+                chrono::DateTime::parse_from_rfc3339(t)
+                    .map_err(|e| AppleCodesignError::CliGeneralError(format!("bad --at time: {e}")))?
+                    .with_timezone(&chrono::Utc),
+            ),
+            None => None,
+        };
+        let opts = crate::verify_bundle::Options {
+            requirement: self.requirement.clone(),
+            at,
+            strict: !self.lenient,
+        };
+        let report = crate::verify_bundle::verify_path(&self.path, &opts);
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            for f in &report.findings {
+                println!("{}: {}: {}", f.severity, f.path, f.message);
+            }
+            if let Some(id) = &report.identity {
+                println!("identifier: {}", id.identifier);
+                if let Some(t) = &id.team_id {
+                    println!("team id: {t}");
+                }
+                println!("chain: {}", id.chain.join(" -> "));
+                println!("cdhash: {}", id.cdhashes.join(", "));
+            }
+            println!(
+                "{} files hashed, {} nested code objects verified",
+                report.files_hashed, report.nested_code_verified
+            );
+            match report.requirement_satisfied {
+                Some(true) => println!("requirement satisfied"),
+                Some(false) => println!("requirement NOT satisfied"),
+                None => {}
+            }
+            println!("{}", if report.ok { "OK" } else { "FAILED" });
+        }
+
+        if report.ok {
+            Ok(())
+        } else {
+            Err(AppleCodesignError::VerificationProblems)
+        }
+    }
+}
+
+#[derive(Parser)]
 struct WindowsStoreExportCertificateChain {
     /// Windows Store to operate on
     #[arg(long, value_parser = WINDOWS_STORE_NAMES, default_value = "user", value_name = "STORE")]
@@ -2374,6 +2447,9 @@ enum Subcommands {
     /// Verifies code signature data
     Verify(Verify),
 
+    /// Strictly verifies a signed bundle or Mach-O file (fork addition)
+    VerifyBundle(VerifyBundle),
+
     /// Export CA certificates from the Windows Store
     WindowsStoreExportCertificateChain(WindowsStoreExportCertificateChain),
 
@@ -2421,6 +2497,7 @@ impl Subcommands {
             Subcommands::SmartcardScan(c) => c,
             Subcommands::Staple(c) => c,
             Subcommands::Verify(c) => c,
+            Subcommands::VerifyBundle(c) => c,
             Subcommands::WindowsStoreExportCertificateChain(c) => c,
             Subcommands::WindowsStorePrintCertificates(c) => c,
             Subcommands::X509Oids(c) => c,

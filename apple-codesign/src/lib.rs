@@ -162,6 +162,7 @@ pub mod specification;
 pub mod stapling;
 pub mod ticket_lookup;
 mod verify;
+pub mod verify_bundle;
 pub use verify::*;
 #[cfg(target_os = "windows")]
 pub mod windows;
