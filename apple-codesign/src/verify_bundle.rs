@@ -288,6 +288,16 @@ fn verify_slice(
         }
     };
 
+    verify_signature(ctx, &sig, display, external)
+}
+
+/// Verify a parsed signature superblob: code directories, the CMS signature, the chain and the special slots.
+fn verify_signature(
+    ctx: &mut Ctx,
+    sig: &EmbeddedSignature,
+    display: &str,
+    external: Option<&ExternalSlots>,
+) -> Option<Signed> {
     let cds = match sig.all_code_directories() {
         Ok(c) if !c.is_empty() => c,
         _ => {
@@ -356,6 +366,14 @@ fn verify_slice(
             for (i, h) in cdhashes.iter().enumerate() {
                 if !listed.contains(h) {
                     ctx.err(display, format!("code directory #{i} (cdhash {}) is not covered by the signature", hex::encode(h)));
+                    return None;
+                }
+            }
+            // The signature also commits to a set of code directories; one that was stripped (typically the
+            // SHA-256 one, leaving only a SHA-1 directory) means the signature is being downgraded.
+            for l in &listed {
+                if !cdhashes.contains(l) {
+                    ctx.err(display, format!("signature covers a code directory (cdhash {}) that is missing", hex::encode(l)));
                     return None;
                 }
             }
@@ -440,6 +458,134 @@ fn verify_slice(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Resource-only bundles: the signature is stored as separate files in _CodeSignature/
+// ---------------------------------------------------------------------------
+
+const MAX_SIG_FILE: u64 = 16 * 1024 * 1024;
+
+fn read_sig_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let p = dir.join(name);
+    match std::fs::metadata(&p) {
+        Ok(m) if m.is_file() && m.len() <= MAX_SIG_FILE => std::fs::read(&p).map(Some).map_err(|e| format!("{name}: {e}")),
+        Ok(_) => Err(format!("{name}: not a regular file or too large")),
+        Err(_) => Ok(None),
+    }
+}
+
+fn blob_magic(b: &[u8]) -> Option<u32> {
+    let head: [u8; 4] = b.get(..4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(head))
+}
+
+/// Assemble the files of `_CodeSignature/` into one signature superblob so the normal verifier can read them.
+/// Files are classified by content (code directory / requirements / CMS), not by their (misleading) names.
+fn assemble_detached(sigdir: &Path) -> Result<Vec<u8>, String> {
+    const CD: u32 = 0xfade0c02;
+    const REQS: u32 = 0xfade0c01;
+    let mut parts: Vec<(u32, Vec<u8>)> = vec![];
+    let primary = read_sig_file(sigdir, "CodeDirectory")?.ok_or("missing _CodeSignature/CodeDirectory")?;
+    if blob_magic(&primary) != Some(CD) {
+        return Err("_CodeSignature/CodeDirectory is not a code directory".into());
+    }
+    parts.push((0, primary));
+    let mut alt = 0u32;
+    for name in std::iter::once("CodeRequirements".to_string()).chain((1..=8).map(|n| format!("CodeRequirements-{n}"))) {
+        let Some(b) = read_sig_file(sigdir, &name)? else { continue };
+        match blob_magic(&b) {
+            Some(REQS) => {
+                if parts.iter().any(|(t, _)| *t == 2) {
+                    return Err("several requirement sets in _CodeSignature".into());
+                }
+                parts.push((2, b));
+            }
+            Some(CD) => {
+                parts.push((0x1000 + alt, b));
+                alt += 1;
+            }
+            _ => return Err(format!("_CodeSignature/{name}: unexpected content")),
+        }
+    }
+    for (_, b) in &parts {
+        let len = b.get(4..8).map(|x| u32::from_be_bytes(x.try_into().unwrap()) as usize);
+        if len != Some(b.len()) {
+            return Err("signature blob length does not match its file size".into());
+        }
+    }
+    let cms = read_sig_file(sigdir, "CodeSignature")?.ok_or("missing _CodeSignature/CodeSignature (unsigned or ad-hoc)")?;
+    let mut wrapped = Vec::with_capacity(cms.len() + 8);
+    wrapped.extend_from_slice(&0xfade0b01u32.to_be_bytes());
+    wrapped.extend_from_slice(&((cms.len() + 8) as u32).to_be_bytes());
+    wrapped.extend_from_slice(&cms);
+    parts.push((0x10000, wrapped));
+
+    let header = 12 + 8 * parts.len();
+    let total = header + parts.iter().map(|(_, b)| b.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&0xfade0cc0u32.to_be_bytes());
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.extend_from_slice(&(parts.len() as u32).to_be_bytes());
+    let mut off = header;
+    for (t, b) in &parts {
+        out.extend_from_slice(&t.to_be_bytes());
+        out.extend_from_slice(&(off as u32).to_be_bytes());
+        off += b.len();
+    }
+    for (_, b) in &parts {
+        out.extend_from_slice(b);
+    }
+    Ok(out)
+}
+
+fn verify_detached(ctx: &mut Ctx, sigdir: &Path, display: &str, external: &ExternalSlots) -> Option<Signed> {
+    let bytes = match assemble_detached(sigdir) {
+        Ok(b) => b,
+        Err(e) => {
+            ctx.err(display, e);
+            return None;
+        }
+    };
+    let sig = match EmbeddedSignature::from_bytes(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            ctx.err(display, format!("cannot parse code signature: {e}"));
+            return None;
+        }
+    };
+    // With no executable, Apple's codesign treats Info.plist as the "code": the code limit is its size and the code
+    // slots are the digests of its pages (a raw page size of 0, decoded as 1, means one page).
+    let Some(info) = external.info_plist.as_deref() else {
+        ctx.err(display, "bundle has no Info.plist to bind the signature to");
+        return None;
+    };
+    if let Ok(cds) = sig.all_code_directories() {
+        for (_slot, cd) in &cds {
+            let page = if cd.page_size <= 1 { info.len().max(1) } else { cd.page_size as usize };
+            let expected: Vec<&[u8]> = if info.is_empty() { vec![] } else { info.chunks(page).collect() };
+            let ok = cd.code_limit as usize == info.len()
+                && cd.code_digests.len() == expected.len()
+                && expected.iter().zip(cd.code_digests.iter()).all(|(chunk, d)| {
+                    cd.digest_type.digest_data(chunk).map(|h| h == d.to_vec()).unwrap_or(false)
+                });
+            if !ok {
+                ctx.err(display, "Info.plist does not match the code digests in the signature");
+                return None;
+            }
+            // The requirements blob is bound by a special slot
+            if let (Some(rec), Some(entry)) = (
+                cd.slot_digests().get(&CodeSigningSlot::RequirementSet),
+                sig.find_slot(CodeSigningSlot::RequirementSet),
+            ) {
+                if !rec.is_null() && entry.digest_with(cd.digest_type).ok() != Some(rec.to_vec()) {
+                    ctx.err(display, "requirements do not match the digest in the signature");
+                    return None;
+                }
+            }
+        }
+    }
+    verify_signature(ctx, &sig, display, Some(external))
+}
+
 /// Extract `cdhashes` from the signed attribute plist, if present.
 fn signed_cdhashes(signer: &SignerInfo) -> Option<Vec<Vec<u8>>> {
     let attrs = signer.signed_attributes()?;
@@ -474,7 +620,8 @@ fn signed_cdhashes(signer: &SignerInfo) -> Option<Vec<Vec<u8>>> {
 struct Layout {
     content_root: PathBuf,
     info_plist: PathBuf,
-    main_exec: PathBuf,
+    /// None for a resource-only bundle (no executable); its signature then lives in _CodeSignature/.
+    main_exec: Option<PathBuf>,
     code_resources: PathBuf,
 }
 
@@ -518,8 +665,19 @@ fn resolve_layout(dir: &Path) -> Result<Layout, String> {
     let main_exec = names
         .iter()
         .flat_map(|n| [content_root.join("MacOS").join(n), content_root.join(n)])
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("main executable not found (tried {})", names.join(", ")))?;
+        .find(|p| p.is_file());
+    // A bundle may legitimately have no executable (plug-ins made of resources). That is accepted only when
+    // Info.plist does not name one and the detached signature files are present; a bundle whose named executable
+    // went missing is an error, so deleting the executable cannot turn a bundle into an "unsigned-code" one.
+    let main_exec = match main_exec {
+        Some(p) => Some(p),
+        None if !info.contains_key("CFBundleExecutable")
+            && content_root.join("_CodeSignature/CodeDirectory").is_file() =>
+        {
+            None
+        }
+        None => return Err(format!("main executable not found (tried {})", names.join(", "))),
+    };
     let code_resources = content_root.join("_CodeSignature/CodeResources");
     Ok(Layout {
         content_root,
@@ -675,7 +833,10 @@ fn verify_bundle_inner(ctx: &mut Ctx, dir: &Path, display: &str, depth: usize) -
         code_resources: cr_bytes.clone(),
     };
 
-    let signed = verify_macho_file(ctx, &layout.main_exec, Some(&external));
+    let signed = match &layout.main_exec {
+        Some(exe) => verify_macho_file(ctx, exe, Some(&external)),
+        None => verify_detached(ctx, &layout.content_root.join("_CodeSignature"), display, &external),
+    };
 
     let resources = match &cr_bytes {
         Some(b) => match Resources::parse(b) {
@@ -733,7 +894,7 @@ fn walk(
             continue;
         }
         // The main executable and Info.plist are bound by the executable's special slots, not CodeResources.
-        if abs == layout.main_exec || abs == layout.info_plist {
+        if layout.main_exec.as_deref() == Some(abs.as_path()) || abs == layout.info_plist {
             seen.insert(rel.clone()); // older signatures also list them in CodeResources
             continue;
         }
