@@ -96,7 +96,7 @@ class T(unittest.TestCase):
         flip_in_code(self.p(EXE)); self.assertFails("digest mismatch", "does not verify")
 
     def test_nested_dylib_code_flip(self):
-        flip_in_code(self.p(NESTED_DYLIB)); self.assertFails("digest mismatch", "does not match")
+        flip_in_code(self.p(NESTED_DYLIB)); self.assertFails("digest mismatch", "does not match", "sealed SHA")
 
     def test_resource_modified(self):
         flip(self.p(SEALED_RES)); self.assertFails("SHA-256", "SHA-1")
